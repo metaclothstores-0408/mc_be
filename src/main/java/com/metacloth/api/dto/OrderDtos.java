@@ -25,7 +25,7 @@ public final class OrderDtos {
 
     public record OrderResponse(Long id, String orderNumber, BigDecimal totalAmount, String status, String shippingName,
                                 String shippingPhone, String shippingAddressLine, String city, String postalCode,
-                                List<ItemResponse> items) {
+                                List<ItemResponse> items, java.time.OffsetDateTime createdAt) {
     }
 
     public record StatusUpdateRequest(@NotBlank String status) {

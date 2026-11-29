@@ -255,6 +255,6 @@ public class OrderService {
     }
 
     public OrderResponse dto(Order o) {
-        return new OrderResponse(o.getId(), o.getOrderNumber(), o.getTotalAmount(), o.getOrderStatus().name(), o.getShippingName(), o.getShippingPhone(), o.getShippingAddressLine(), o.getCity(), o.getPostalCode(), o.getItems().stream().map(i -> new ItemResponse(i.getId(), i.getProductVariant().getId(), i.getAvatar() == null ? null : i.getAvatar().getId(), i.getQuantity(), i.getUnitPrice(), i.getPrintConfigJson(), i.getPreviewRenderUrl())).toList());
+        return new OrderResponse(o.getId(), o.getOrderNumber(), o.getTotalAmount(), o.getOrderStatus().name(), o.getShippingName(), o.getShippingPhone(), o.getShippingAddressLine(), o.getCity(), o.getPostalCode(), o.getItems().stream().map(i -> new ItemResponse(i.getId(), i.getProductVariant().getId(), i.getAvatar() == null ? null : i.getAvatar().getId(), i.getQuantity(), i.getUnitPrice(), i.getPrintConfigJson(), i.getPreviewRenderUrl())).toList(), o.getCreatedAt());
     }
 }
