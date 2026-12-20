@@ -148,7 +148,9 @@ public class AdminController {
         }
         boolean sent = emailService.sendAdminTestEmail(to);
         if (!sent) {
-            throw new ApiException(HttpStatus.BAD_GATEWAY, "Failed to send test email. Check server logs for SMTP error details.");
+            String detail = emailService.getLastError();
+            throw new ApiException(HttpStatus.BAD_GATEWAY,
+                    "Failed to send test email." + (detail != null && !detail.isBlank() ? " Cause: " + detail : " Check server logs."));
         }
         return Map.of(
                 "sent", true,

@@ -40,6 +40,7 @@ public class EmailService {
     private String[] orderNotificationEmails = new String[0];
     private long maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES;
     private boolean attachImages = false;
+    private volatile String lastError;
 
     public record EmailAttachment(String filename, byte[] bytes, String contentType) {}
 
@@ -226,6 +227,10 @@ public class EmailService {
         return fromAddress;
     }
 
+    public String getLastError() {
+        return lastError;
+    }
+
     /**
      * Reusable HTML email sender (for admin alerts now and customer notifications later).
      */
@@ -258,10 +263,12 @@ public class EmailService {
             }
 
             mailSender.send(message);
+            this.lastError = null;
             log.info("Email sent successfully: subject='{}', to={}, attachments={}",
                     subject, Arrays.toString(to), attachments != null ? attachments.size() : 0);
             return true;
         } catch (Exception e) {
+            this.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
             log.error("Failed to send email '{}': {}", subject, e.getMessage(), e);
             return false;
         }
