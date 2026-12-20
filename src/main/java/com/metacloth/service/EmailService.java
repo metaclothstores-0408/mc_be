@@ -37,7 +37,7 @@ public class EmailService {
     private boolean configured = false;
     private String fromAddress;
     private String fromName;
-    private String[] adminEmails = new String[0];
+    private String[] orderNotificationEmails = new String[0];
     private long maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES;
     private boolean attachImages = false;
 
@@ -155,16 +155,18 @@ public class EmailService {
                     "SHADE 01 Hub"
             );
 
-            String adminRaw = firstNonBlank(
-                    properties.admin() != null ? properties.admin().emails() : null,
-                    System.getProperty("ADMIN_EMAILS"),
-                    System.getenv("ADMIN_EMAILS"),
-                    dotEnv.get("ADMIN_EMAILS")
+            // Strictly decoupled from ADMIN_EMAILS so granting admin access never leaks order/artwork emails
+            String notifyRaw = firstNonBlank(
+                    mailCfg != null ? mailCfg.orderNotificationEmails() : null,
+                    System.getProperty("ORDER_NOTIFICATION_EMAILS"),
+                    System.getenv("ORDER_NOTIFICATION_EMAILS"),
+                    dotEnv.get("ORDER_NOTIFICATION_EMAILS")
             );
-            if (adminRaw != null && !adminRaw.isBlank()) {
-                this.adminEmails = Arrays.stream(adminRaw.split(","))
+            if (notifyRaw != null && !notifyRaw.isBlank()) {
+                this.orderNotificationEmails = Arrays.stream(notifyRaw.split(","))
                         .map(String::trim)
                         .filter(s -> !s.isBlank())
+                        .distinct()
                         .toArray(String[]::new);
             }
 
@@ -205,8 +207,8 @@ public class EmailService {
 
             this.mailSender = sender;
             this.configured = true;
-            log.info("SMTP mail sender initialized ({}:{}, from={}, adminRecipients={})",
-                    host.trim(), port, fromAddress, Arrays.toString(adminEmails));
+            log.info("SMTP mail sender initialized ({}:{}, from={}, orderNotificationRecipients={})",
+                    host.trim(), port, fromAddress, Arrays.toString(orderNotificationEmails));
         } catch (Exception e) {
             log.error("Failed to initialize SMTP EmailService: {}", e.getMessage(), e);
         }
@@ -216,8 +218,8 @@ public class EmailService {
         return enabled && configured && mailSender != null;
     }
 
-    public String[] getAdminEmails() {
-        return adminEmails.clone();
+    public String[] getOrderNotificationEmails() {
+        return orderNotificationEmails.clone();
     }
 
     public String getFromAddress() {
@@ -271,7 +273,7 @@ public class EmailService {
     public boolean sendAdminTestEmail(String targetEmail) {
         String[] recipients = (targetEmail != null && !targetEmail.isBlank())
                 ? new String[]{targetEmail.trim()}
-                : adminEmails;
+                : orderNotificationEmails;
         String nowIst = OffsetDateTime.now(IST).format(IST_FMT);
         String html = """
                 <div style="font-family:Arial,Helvetica,sans-serif;background:#0b0b0c;color:#f4f4f5;padding:32px;border-radius:12px;">
@@ -298,8 +300,8 @@ public class EmailService {
             log.warn("SMTP not configured; skipping admin production email for order {}", order.orderNumber());
             return false;
         }
-        if (adminEmails == null || adminEmails.length == 0) {
-            log.warn("ADMIN_EMAILS not configured; skipping admin production email for order {}", order.orderNumber());
+        if (orderNotificationEmails == null || orderNotificationEmails.length == 0) {
+            log.warn("ORDER_NOTIFICATION_EMAILS not configured; skipping production email for order {}", order.orderNumber());
             return false;
         }
 
@@ -351,7 +353,7 @@ public class EmailService {
                 subjectPrefix, order.orderNumber(), formatInr(order.totalAmount()));
 
         String html = buildAdminProductionHtml(order, items, attachedNotes, oversizedNotes);
-        return sendEmail(adminEmails, subject, html, attachments);
+        return sendEmail(orderNotificationEmails, subject, html, attachments);
     }
 
     private String buildAdminProductionHtml(

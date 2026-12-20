@@ -153,7 +153,7 @@ public class AdminController {
         return Map.of(
                 "sent", true,
                 "from", Objects.toString(emailService.getFromAddress(), ""),
-                "recipients", (to != null && !to.isBlank()) ? List.of(to.trim()) : Arrays.asList(emailService.getAdminEmails())
+                "recipients", (to != null && !to.isBlank()) ? List.of(to.trim()) : Arrays.asList(emailService.getOrderNotificationEmails())
         );
     }
 

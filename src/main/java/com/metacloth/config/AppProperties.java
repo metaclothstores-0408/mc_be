@@ -72,7 +72,8 @@ public record AppProperties(
             String from,
             String fromName,
             long maxAttachmentBytes,
-            boolean attachImages
+            boolean attachImages,
+            String orderNotificationEmails
     ) {
     }
 
