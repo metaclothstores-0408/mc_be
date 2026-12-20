@@ -128,15 +128,16 @@ public class DtfProductionService {
             );
         }
 
-        // No DTF parameters -> just fetch & attach original lossless artwork if reachable
+        // No DTF parameters -> ensure actual/original artwork has a real HTTP R2 link
         if (dtf == null) {
             FetchedBytes orig = tryFetchImageBytes(originalUrl, originalFilename);
+            String origHttpUrl = ensureHttpOriginalUrl(snapshot.orderId(), itemSnap.itemId(), originalUrl, originalFilename, orig);
             String origAttachName = resolveOriginalAttachmentName(snapshot.orderNumber(), itemSnap.itemId(), originalFilename, orig != null ? orig.contentType() : null);
             return new ProductionEmailItem(
                     itemSnap,
                     "ORIGINAL_ONLY",
                     null,
-                    isHttp(originalUrl) ? originalUrl : null,
+                    origHttpUrl,
                     originalFilename,
                     null,
                     null,
@@ -245,11 +246,12 @@ public class DtfProductionService {
                     snapshot.orderNumber(), itemSnap.itemId(), objectKey, pngBytes.length);
 
             String dtfFilename = snapshot.orderNumber() + "_item" + itemSnap.itemId() + "_DTF_300DPI.png";
+            String origHttpUrl = ensureHttpOriginalUrl(snapshot.orderId(), itemSnap.itemId(), originalUrl, originalFilename, orig);
             return new ProductionEmailItem(
                     itemSnap,
                     "READY",
                     isHttp(r2Url) ? r2Url : null,
-                    isHttp(originalUrl) ? originalUrl : null,
+                    origHttpUrl,
                     originalFilename,
                     sheetPreset.toUpperCase(),
                     printWidthInches,
@@ -261,7 +263,7 @@ public class DtfProductionService {
                     null,
                     pngBytes,
                     dtfFilename,
-                    null, // Original is linked via Download button to avoid doubling email attachment size
+                    null,
                     null,
                     null
             );
@@ -274,14 +276,15 @@ public class DtfProductionService {
             }
             log.error("DTF render failed for order {} item {}: {}", snapshot.orderNumber(), itemSnap.itemId(), errMsg, e);
 
-            // Fallback: still deliver the original lossless artwork to admin so print is never delayed!
+            // Fallback: still deliver the original lossless artwork link to admin so print is never delayed!
             if (orig == null) orig = tryFetchImageBytes(originalUrl, originalFilename);
+            String origHttpUrl = ensureHttpOriginalUrl(snapshot.orderId(), itemSnap.itemId(), originalUrl, originalFilename, orig);
             String origAttachName = resolveOriginalAttachmentName(snapshot.orderNumber(), itemSnap.itemId(), originalFilename, orig != null ? orig.contentType() : null);
             return new ProductionEmailItem(
                     itemSnap,
                     "FAILED",
                     null,
-                    isHttp(originalUrl) ? originalUrl : null,
+                    origHttpUrl,
                     originalFilename,
                     sheetPreset.toUpperCase(),
                     printWidthInches,
@@ -298,6 +301,32 @@ public class DtfProductionService {
                     orig != null ? orig.contentType() : null
             );
         }
+    }
+
+    private String ensureHttpOriginalUrl(Long orderId, Long itemId, String originalUrl, String filenameHint, FetchedBytes orig) {
+        if (isHttp(originalUrl)) return originalUrl;
+        if (originalUrl != null && !originalUrl.isBlank() && !originalUrl.startsWith("data:") && !originalUrl.toLowerCase().startsWith("blob:")) {
+            // Raw R2 object key -> generate accessible HTTPS URL
+            String resolved = r2Storage.getFileUrl(originalUrl);
+            if (isHttp(resolved)) return resolved;
+        }
+        // Data URL (or non-HTTP source with fetched bytes) -> upload lossless bytes to R2 so mail body always has a clickable HTTPS link
+        if (orig != null && orig.bytes() != null && orig.bytes().length > 0) {
+            try {
+                String ext = "png";
+                if (orig.contentType() != null) {
+                    if (orig.contentType().contains("jpeg") || orig.contentType().contains("jpg")) ext = "jpg";
+                    else if (orig.contentType().contains("webp")) ext = "webp";
+                }
+                long oid = orderId != null ? orderId : 0L;
+                String key = String.format("orders/%d/items/%d/original_artwork_%d.%s", oid, itemId, System.currentTimeMillis(), ext);
+                String uploaded = r2Storage.uploadBytes(key, orig.bytes(), orig.contentType());
+                if (isHttp(uploaded)) return uploaded;
+            } catch (Exception ex) {
+                log.warn("Failed to upload original artwork to R2 for email link: {}", ex.getMessage());
+            }
+        }
+        return null;
     }
 
     private ProductionEmailItem buildFallbackEmailItem(OrderItemSnapshot itemSnap, String errorMessage) {

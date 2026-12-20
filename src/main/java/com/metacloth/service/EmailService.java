@@ -39,6 +39,7 @@ public class EmailService {
     private String fromName;
     private String[] adminEmails = new String[0];
     private long maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES;
+    private boolean attachImages = false;
 
     public record EmailAttachment(String filename, byte[] bytes, String contentType) {}
 
@@ -170,6 +171,11 @@ public class EmailService {
             if (mailCfg != null && mailCfg.maxAttachmentBytes() > 0) {
                 this.maxAttachmentBytes = mailCfg.maxAttachmentBytes();
             }
+            this.attachImages = mailCfg != null && mailCfg.attachImages();
+            String envAttach = firstNonBlank(System.getProperty("SMTP_ATTACH_IMAGES"), System.getenv("SMTP_ATTACH_IMAGES"), dotEnv.get("SMTP_ATTACH_IMAGES"));
+            if (envAttach != null && !envAttach.isBlank()) {
+                this.attachImages = Boolean.parseBoolean(envAttach.trim());
+            }
 
             if (!enabled) {
                 log.info("SMTP email notifications are disabled (SMTP_ENABLED=false).");
@@ -232,14 +238,15 @@ public class EmailService {
         }
 
         try {
+            boolean hasAttachments = attachments != null && attachments.stream().anyMatch(a -> a != null && a.bytes() != null && a.bytes().length > 0);
             MimeMessage message = mailSender.createMimeMessage();
-            MimeMessageHelper helper = new MimeMessageHelper(message, true, StandardCharsets.UTF_8.name());
+            MimeMessageHelper helper = new MimeMessageHelper(message, hasAttachments, StandardCharsets.UTF_8.name());
             helper.setFrom(new InternetAddress(fromAddress, fromName, StandardCharsets.UTF_8.name()));
             helper.setTo(to);
             helper.setSubject(subject);
             helper.setText(htmlBody, true);
 
-            if (attachments != null) {
+            if (hasAttachments) {
                 for (EmailAttachment att : attachments) {
                     if (att == null || att.bytes() == null || att.bytes().length == 0) continue;
                     String safeName = sanitizeFilename(att.filename());
@@ -296,46 +303,47 @@ public class EmailService {
             return false;
         }
 
-        // Prepare lossless attachments within Gmail's safe limit (no recompression!)
+        // By default send lightweight HTML with direct lossless R2 links + visual previews (no bulky attachments).
+        // Set SMTP_ATTACH_IMAGES=true to also attach raw image bytes.
         List<EmailAttachment> attachments = new ArrayList<>();
         Map<Long, List<String>> attachedNotes = new HashMap<>();
         Map<Long, List<String>> oversizedNotes = new HashMap<>();
         long totalBytes = 0L;
 
-        for (ProductionEmailItem pItem : items) {
-            Long itemId = pItem.item().itemId();
-            List<String> attached = new ArrayList<>();
-            List<String> oversized = new ArrayList<>();
+        if (attachImages) {
+            for (ProductionEmailItem pItem : items) {
+                Long itemId = pItem.item().itemId();
+                List<String> attached = new ArrayList<>();
+                List<String> oversized = new ArrayList<>();
 
-            // 1. Prefer attaching the lossless 300 DPI print-ready PNG when available
-            if (pItem.dtfPngBytes() != null && pItem.dtfPngBytes().length > 0) {
-                long size = pItem.dtfPngBytes().length;
-                if (totalBytes + size <= maxAttachmentBytes) {
-                    String fname = firstNonBlank(pItem.dtfFilename(), order.orderNumber() + "_item" + itemId + "_300dpi.png");
-                    attachments.add(new EmailAttachment(fname, pItem.dtfPngBytes(), "image/png"));
-                    totalBytes += size;
-                    attached.add(fname + " (" + formatMb(size) + ")");
-                } else {
-                    oversized.add("300 DPI print file (" + formatMb(size) + ") exceeds email attachment limit — use the Download button above.");
+                if (pItem.dtfPngBytes() != null && pItem.dtfPngBytes().length > 0) {
+                    long size = pItem.dtfPngBytes().length;
+                    if (totalBytes + size <= maxAttachmentBytes) {
+                        String fname = firstNonBlank(pItem.dtfFilename(), order.orderNumber() + "_item" + itemId + "_300dpi.png");
+                        attachments.add(new EmailAttachment(fname, pItem.dtfPngBytes(), "image/png"));
+                        totalBytes += size;
+                        attached.add(fname + " (" + formatMb(size) + ")");
+                    } else {
+                        oversized.add("300 DPI print file (" + formatMb(size) + ") exceeds email attachment limit — use the link above.");
+                    }
                 }
-            }
 
-            // 2. Also attach the original uploaded artwork if available (if different from processed DTF, or if DTF wasn't generated)
-            if (pItem.originalBytes() != null && pItem.originalBytes().length > 0) {
-                long size = pItem.originalBytes().length;
-                if (totalBytes + size <= maxAttachmentBytes) {
-                    String ct = firstNonBlank(pItem.originalContentType(), "image/png");
-                    String fname = firstNonBlank(pItem.originalAttachmentFilename(), order.orderNumber() + "_item" + itemId + "_original.png");
-                    attachments.add(new EmailAttachment(fname, pItem.originalBytes(), ct));
-                    totalBytes += size;
-                    attached.add(fname + " (" + formatMb(size) + ")");
-                } else {
-                    oversized.add("Original artwork (" + formatMb(size) + ") exceeds email attachment limit — use the Download button above.");
+                if (pItem.originalBytes() != null && pItem.originalBytes().length > 0) {
+                    long size = pItem.originalBytes().length;
+                    if (totalBytes + size <= maxAttachmentBytes) {
+                        String ct = firstNonBlank(pItem.originalContentType(), "image/png");
+                        String fname = firstNonBlank(pItem.originalAttachmentFilename(), order.orderNumber() + "_item" + itemId + "_original.png");
+                        attachments.add(new EmailAttachment(fname, pItem.originalBytes(), ct));
+                        totalBytes += size;
+                        attached.add(fname + " (" + formatMb(size) + ")");
+                    } else {
+                        oversized.add("Original artwork (" + formatMb(size) + ") exceeds email attachment limit — use the link above.");
+                    }
                 }
-            }
 
-            attachedNotes.put(itemId, attached);
-            oversizedNotes.put(itemId, oversized);
+                attachedNotes.put(itemId, attached);
+                oversizedNotes.put(itemId, oversized);
+            }
         }
 
         String subjectPrefix = order.isPaymentConfirmed() ? "NEW PAID ORDER" : "NEW ORDER";
@@ -369,20 +377,6 @@ public class EmailService {
                 case "FAILED" -> "DTF RENDER FAILED (USE ORIGINAL)";
                 default -> "ORIGINAL ARTWORK";
             };
-
-            StringBuilder buttons = new StringBuilder();
-            if (isHttpUrl(pItem.dtfDownloadUrl())) {
-                buttons.append(String.format(
-                        "<a href=\"%s\" style=\"display:inline-block;background:#ffffff;color:#09090b;text-decoration:none;font-weight:700;font-size:12px;padding:10px 16px;border-radius:8px;margin:6px 8px 0 0;\">Download 300 DPI Print PNG</a>",
-                        escapeHtml(pItem.dtfDownloadUrl())
-                ));
-            }
-            if (isHttpUrl(pItem.originalAssetUrl())) {
-                buttons.append(String.format(
-                        "<a href=\"%s\" style=\"display:inline-block;background:#27272a;color:#f4f4f5;text-decoration:none;font-weight:600;font-size:12px;padding:10px 16px;border-radius:8px;border:1px solid #3f3f46;margin:6px 8px 0 0;\">Download Original Artwork</a>",
-                        escapeHtml(pItem.originalAssetUrl())
-                ));
-            }
 
             List<String> attached = attachedNotes.getOrDefault(it.itemId(), List.of());
             List<String> oversized = oversizedNotes.getOrDefault(it.itemId(), List.of());
@@ -418,6 +412,38 @@ public class EmailService {
             if (hasText(pItem.stripColorHex())) specsRows += specRow("BG Strip Color", pItem.stripColorHex() + (pItem.stripSensitivity() != null ? " (sens: " + pItem.stripSensitivity() + ")" : ""));
             if (pItem.halftoneDensity() != null) specsRows += specRow("Halftone Density", pItem.halftoneDensity() + "%");
 
+            StringBuilder imageCards = new StringBuilder();
+            if (isHttpUrl(pItem.originalAssetUrl()) || isHttpUrl(pItem.dtfDownloadUrl())) {
+                imageCards.append("<table role=\"presentation\" style=\"width:100%;border-collapse:separate;border-spacing:8px 0;margin:14px -8px 0;\"><tr>");
+                if (isHttpUrl(pItem.originalAssetUrl())) {
+                    String origUrlEsc = escapeHtml(pItem.originalAssetUrl());
+                    imageCards.append("""
+                            <td style="width:50%%;vertical-align:top;background:#09090b;border:1px solid #27272a;border-radius:10px;padding:12px;">
+                              <p style="margin:0 0 8px;font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#a1a1aa;">Actual / Original Image</p>
+                              <a href="%s" style="display:block;text-align:center;background:#18181b;border-radius:8px;padding:8px;margin-bottom:10px;">
+                                <img src="%s" alt="Original Artwork" style="max-width:100%%;max-height:180px;height:auto;border-radius:4px;display:inline-block;"/>
+                              </a>
+                              <a href="%s" style="display:block;text-align:center;background:#27272a;color:#f4f4f5;text-decoration:none;font-weight:700;font-size:12px;padding:9px 12px;border-radius:7px;border:1px solid #3f3f46;">Open / Download Original</a>
+                              <p style="margin:8px 0 0;font-size:10px;color:#71717a;word-break:break-all;line-height:1.4;"><a href="%s" style="color:#a1a1aa;">%s</a></p>
+                            </td>
+                            """.formatted(origUrlEsc, origUrlEsc, origUrlEsc, origUrlEsc, origUrlEsc));
+                }
+                if (isHttpUrl(pItem.dtfDownloadUrl())) {
+                    String dtfUrlEsc = escapeHtml(pItem.dtfDownloadUrl());
+                    imageCards.append("""
+                            <td style="width:50%%;vertical-align:top;background:#09090b;border:1px solid #27272a;border-radius:10px;padding:12px;">
+                              <p style="margin:0 0 8px;font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#34d399;">Processed 300 DPI Print Image</p>
+                              <a href="%s" style="display:block;text-align:center;background:#18181b;border-radius:8px;padding:8px;margin-bottom:10px;">
+                                <img src="%s" alt="Processed 300 DPI DTF PNG" style="max-width:100%%;max-height:180px;height:auto;border-radius:4px;display:inline-block;"/>
+                              </a>
+                              <a href="%s" style="display:block;text-align:center;background:#ffffff;color:#09090b;text-decoration:none;font-weight:700;font-size:12px;padding:9px 12px;border-radius:7px;">Open / Download 300 DPI PNG</a>
+                              <p style="margin:8px 0 0;font-size:10px;color:#71717a;word-break:break-all;line-height:1.4;"><a href="%s" style="color:#6ee7b7;">%s</a></p>
+                            </td>
+                            """.formatted(dtfUrlEsc, dtfUrlEsc, dtfUrlEsc, dtfUrlEsc, dtfUrlEsc));
+                }
+                imageCards.append("</tr></table>");
+            }
+
             itemsHtml.append("""
                     <div style="margin-top:16px;background:#18181b;border:1px solid #27272a;border-radius:10px;padding:16px;">
                       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
@@ -427,7 +453,7 @@ public class EmailService {
                       <table style="width:100%%;border-collapse:collapse;font-size:12px;">
                         %s
                       </table>
-                      <div style="margin-top:12px;">%s</div>
+                      %s
                       %s
                     </div>
                     """.formatted(
@@ -436,7 +462,7 @@ public class EmailService {
                     it.quantity(),
                     statusColor, statusColor, escapeHtml(statusLabel),
                     specsRows,
-                    buttons,
+                    imageCards,
                     attachInfo
             ));
         }
@@ -474,7 +500,7 @@ public class EmailService {
 
                     <hr style="border:none;border-top:1px solid #27272a;margin:24px 0 12px;"/>
                     <p style="margin:0;font-size:11px;color:#71717a;line-height:1.5;">
-                      Note: Presigned Cloudflare R2 download links stay active for 7 days. Attachments are sent byte-for-byte with zero compression.
+                      Note: Both links point directly to full-resolution, uncompressed files in Cloudflare R2 (presigned links stay active for 7 days).
                     </p>
                   </div>
                 </div>

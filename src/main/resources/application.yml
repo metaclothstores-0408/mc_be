@@ -73,5 +73,6 @@ metacloth:
     from: ${SMTP_FROM:metaclothstores@gmail.com}
     from-name: ${SMTP_FROM_NAME:SHADE 01 Hub}
     max-attachment-bytes: ${SMTP_MAX_ATTACHMENT_BYTES:16777216}
+    attach-images: ${SMTP_ATTACH_IMAGES:false}
   admin:
     emails: ${ADMIN_EMAILS:metaclothstores@gmail.com}

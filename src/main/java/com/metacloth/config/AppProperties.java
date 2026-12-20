@@ -71,7 +71,8 @@ public record AppProperties(
             String password,
             String from,
             String fromName,
-            long maxAttachmentBytes
+            long maxAttachmentBytes,
+            boolean attachImages
     ) {
     }
 
