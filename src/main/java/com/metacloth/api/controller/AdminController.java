@@ -9,6 +9,7 @@ import com.metacloth.exception.ApiException;
 import com.metacloth.repository.DtfDesignCollectionRepository;
 import com.metacloth.repository.OrderRepository;
 import com.metacloth.repository.UserRepository;
+import com.metacloth.service.EmailService;
 import com.metacloth.service.OrderService;
 import com.metacloth.service.ProductReviewService;
 import com.metacloth.service.R2StorageService;
@@ -33,6 +34,7 @@ public class AdminController {
     private final R2StorageService r2Storage;
     private final DtfDesignCollectionRepository collections;
     private final StorageCleanupScheduler cleanupScheduler;
+    private final EmailService emailService;
 
     @GetMapping("/orders")
     public List<OrderResponse> orders() {
@@ -134,6 +136,25 @@ public class AdminController {
     @PostMapping("/storage/cleanup")
     public StorageCleanupScheduler.CleanupReport runStorageCleanup() {
         return cleanupScheduler.runScheduledCleanup();
+    }
+
+    /**
+     * Admin SMTP diagnostic endpoint to verify email delivery configuration on Render/production.
+     */
+    @PostMapping("/mail/test")
+    public Map<String, Object> testMail(@RequestParam(required = false) String to) {
+        if (!emailService.isConfigured()) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "SMTP is not configured. Set SMTP_USERNAME and SMTP_PASSWORD.");
+        }
+        boolean sent = emailService.sendAdminTestEmail(to);
+        if (!sent) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "Failed to send test email. Check server logs for SMTP error details.");
+        }
+        return Map.of(
+                "sent", true,
+                "from", Objects.toString(emailService.getFromAddress(), ""),
+                "recipients", (to != null && !to.isBlank()) ? List.of(to.trim()) : Arrays.asList(emailService.getAdminEmails())
+        );
     }
 
     private AdminUserResponse toAdminUser(User user) {

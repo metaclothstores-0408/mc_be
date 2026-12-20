@@ -11,11 +11,15 @@ import com.metacloth.repository.AvatarRepository;
 import com.metacloth.repository.OrderRepository;
 import com.metacloth.repository.ProductVariantRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.metacloth.service.EmailService.OrderItemSnapshot;
+import com.metacloth.service.EmailService.OrderProductionSnapshot;
 import lombok.extern.slf4j.Slf4j;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -80,13 +84,97 @@ public class OrderService {
         }
         o.setTotalAmount(total);
         Order saved = orders.save(o);
-        // --- Isolated async DTF production pipeline (non-blocking) ---
+        // --- Build immutable snapshot while inside transaction (prevents lazy-load issues in @Async) ---
+        OrderProductionSnapshot snapshot = buildProductionSnapshot(saved);
+        // --- Trigger isolated async DTF production + admin SMTP email pipeline after DB commit ---
         try {
-            dtfProductionService.processOrderAsync(saved.getId(), saved.getItems());
+            Runnable dispatch = () -> {
+                try {
+                    dtfProductionService.processOrderAndNotifyAsync(snapshot);
+                } catch (Exception ex) {
+                    log.warn("DTF/Email async trigger failed for order {}: {}", saved.getOrderNumber(), ex.getMessage());
+                }
+            };
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        dispatch.run();
+                    }
+                });
+            } else {
+                dispatch.run();
+            }
         } catch (Exception e) {
             log.warn("DTF trigger failed for order {}: {}", saved.getId(), e.getMessage());
         }
         return dto(saved);
+    }
+
+    private OrderProductionSnapshot buildProductionSnapshot(Order saved) {
+        List<OrderItemSnapshot> itemSnapshots = new ArrayList<>();
+        for (OrderItem oi : saved.getItems()) {
+            ProductVariant v = oi.getProductVariant();
+            String productName = (v != null && v.getProduct() != null) ? v.getProduct().getName() : "Custom Apparel";
+            String garmentType = (v != null && v.getProduct() != null && v.getProduct().getGarmentType() != null)
+                    ? v.getProduct().getGarmentType().name()
+                    : null;
+            String color = (v != null) ? v.getColorName() : null;
+            String size = (v != null) ? v.getSize() : null;
+
+            // Prefer exact customer selection recorded in printConfigJson over catalog fallback variant
+            if (oi.getPrintConfigJson() != null && !oi.getPrintConfigJson().isBlank()) {
+                try {
+                    var node = objectMapper.readTree(oi.getPrintConfigJson());
+                    if (node.has("garmentType") && !node.get("garmentType").isNull()) {
+                        String gt = node.get("garmentType").asText();
+                        if (!gt.isBlank()) {
+                            garmentType = gt.trim().toUpperCase();
+                            productName = switch (garmentType) {
+                                case "OVERSIZED" -> "SHADE 01 Oversized Boxy Tee";
+                                case "ROUND_NECK" -> "SHADE 01 Heavyweight Classic Tee";
+                                case "HOODIE" -> "SHADE 01 French Terry Boxy Hoodie";
+                                case "ACID_WASH" -> "SHADE 01 Vintage Mineral Wash Tee";
+                                default -> productName;
+                            };
+                        }
+                    }
+                    if (node.has("color") && !node.get("color").isNull() && !node.get("color").asText().isBlank()) {
+                        color = node.get("color").asText().trim();
+                    }
+                    if (node.has("size") && !node.get("size").isNull() && !node.get("size").asText().isBlank()) {
+                        size = node.get("size").asText().trim();
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            itemSnapshots.add(new OrderItemSnapshot(
+                    oi.getId(),
+                    productName,
+                    garmentType,
+                    color,
+                    size,
+                    oi.getQuantity(),
+                    oi.getUnitPrice(),
+                    oi.getPrintConfigJson(),
+                    oi.getPreviewRenderUrl()
+            ));
+        }
+
+        return new OrderProductionSnapshot(
+                saved.getId(),
+                saved.getOrderNumber(),
+                saved.getTotalAmount(),
+                saved.getShippingName(),
+                saved.getShippingPhone(),
+                saved.getShippingAddressLine(),
+                saved.getCity(),
+                saved.getPostalCode(),
+                saved.getRazorpayOrderId(),
+                saved.getRazorpayPaymentId(),
+                saved.getCreatedAt(),
+                itemSnapshots
+        );
     }
 
     public BigDecimal calculateVerifiedTotal(CreateOrderRequest r) {

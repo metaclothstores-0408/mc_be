@@ -11,6 +11,7 @@ public record AppProperties(
         Dtf dtf,
         R2 r2,
         Razorpay razorpay,
+        Mail mail,
         Admin admin
 ) {
 
@@ -59,6 +60,18 @@ public record AppProperties(
             String keyId,
             String keySecret,
             String webhookSecret
+    ) {
+    }
+
+    public record Mail(
+            boolean enabled,
+            String host,
+            int port,
+            String username,
+            String password,
+            String from,
+            String fromName,
+            long maxAttachmentBytes
     ) {
     }
 

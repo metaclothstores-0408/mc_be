@@ -8,6 +8,10 @@ import com.metacloth.config.AppProperties;
 import com.metacloth.domain.entity.DtfProductionAsset;
 import com.metacloth.domain.entity.OrderItem;
 import com.metacloth.repository.DtfProductionAssetRepository;
+import com.metacloth.repository.OrderItemRepository;
+import com.metacloth.service.EmailService.OrderItemSnapshot;
+import com.metacloth.service.EmailService.OrderProductionSnapshot;
+import com.metacloth.service.EmailService.ProductionEmailItem;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Async;
@@ -23,6 +27,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 
@@ -32,9 +37,11 @@ import java.util.List;
 public class DtfProductionService {
 
     private final DtfProductionAssetRepository assets;
+    private final OrderItemRepository orderItems;
     private final AppProperties props;
     private final ObjectMapper objectMapper;
     private final R2StorageService r2Storage;
+    private final EmailService emailService;
 
     private static final int[] BAYER = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
     private static final int DPI = 300;
@@ -52,6 +59,374 @@ public class DtfProductionService {
             }
         }
         log.info("DTF pipeline finished order {}", orderId);
+    }
+
+    @Async
+    public void processOrderAndNotifyAsync(OrderProductionSnapshot snapshot) {
+        List<ProductionEmailItem> emailItems = new ArrayList<>();
+        for (OrderItemSnapshot itemSnap : snapshot.items()) {
+            try {
+                emailItems.add(processSnapshotItem(snapshot, itemSnap));
+            } catch (Exception e) {
+                log.error("DTF pipeline failed for order {} item {}: {}",
+                        snapshot.orderNumber(), itemSnap.itemId(), e.getMessage(), e);
+                emailItems.add(buildFallbackEmailItem(itemSnap, e.getMessage()));
+            }
+        }
+        log.info("DTF pipeline finished for order {}", snapshot.orderNumber());
+
+        if (snapshot.isPaymentConfirmed()) {
+            try {
+                emailService.sendAdminOrderProductionEmail(snapshot, emailItems);
+            } catch (Exception mailErr) {
+                log.error("Admin SMTP notification failed for order {}: {}",
+                        snapshot.orderNumber(), mailErr.getMessage(), mailErr);
+            }
+        }
+    }
+
+    private ProductionEmailItem processSnapshotItem(OrderProductionSnapshot snapshot, OrderItemSnapshot itemSnap) {
+        String printConfigJson = itemSnap.printConfigJson();
+        JsonNode root = null;
+        if (printConfigJson != null && !printConfigJson.isBlank()) {
+            try {
+                root = objectMapper.readTree(printConfigJson);
+            } catch (Exception e) {
+                log.warn("DTF invalid JSON for item {}", itemSnap.itemId());
+            }
+        }
+
+        JsonNode dtf = (root != null && root.has("dtf_print_parameters") && !root.get("dtf_print_parameters").isNull())
+                ? root.get("dtf_print_parameters")
+                : null;
+
+        String originalFilename = (dtf != null) ? pickText(dtf, new String[]{"original_filename", "originalFilename"}, null) : null;
+        String printPlacement = (dtf != null) ? pickText(dtf, new String[]{"print_placement", "printPlacement"}, null) : null;
+        Double collarDistance = (dtf != null) ? pickDoubleOrNull(dtf, new String[]{"collar_distance_inches", "collarDistanceInches"}) : null;
+
+        String originalUrl = resolveSourceUrl(dtf, itemSnap.previewRenderUrl());
+        if (originalUrl == null || originalUrl.isBlank()) {
+            return new ProductionEmailItem(
+                    itemSnap,
+                    "ORIGINAL_ONLY",
+                    null,
+                    itemSnap.previewRenderUrl(),
+                    originalFilename,
+                    null,
+                    null,
+                    collarDistance,
+                    printPlacement,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null
+            );
+        }
+
+        // No DTF parameters -> just fetch & attach original lossless artwork if reachable
+        if (dtf == null) {
+            FetchedBytes orig = tryFetchImageBytes(originalUrl, originalFilename);
+            String origAttachName = resolveOriginalAttachmentName(snapshot.orderNumber(), itemSnap.itemId(), originalFilename, orig != null ? orig.contentType() : null);
+            return new ProductionEmailItem(
+                    itemSnap,
+                    "ORIGINAL_ONLY",
+                    null,
+                    isHttp(originalUrl) ? originalUrl : null,
+                    originalFilename,
+                    null,
+                    null,
+                    collarDistance,
+                    printPlacement,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    orig != null ? orig.bytes() : null,
+                    origAttachName,
+                    orig != null ? orig.contentType() : null
+            );
+        }
+
+        String stripHex = pickText(dtf, new String[]{"strip_color_hex", "stripColorHex"}, "#ffffff");
+        int sens = pickInt(dtf, new String[]{"strip_sensitivity", "stripSensitivity"}, 30);
+        int halftone = pickInt(dtf, new String[]{"halftone_density", "halftoneDensity"}, 0);
+        double printScale = pickDouble(dtf, new String[]{"print_scale", "printScale"}, 1.0);
+        if (printScale < 0.4) printScale = 0.4;
+        if (printScale > 4.0) printScale = 4.0;
+
+        String sheetPreset = pickText(dtf, new String[]{"selected_sheet_preset", "selectedSheetPreset"}, "A3");
+        if (!"A4".equalsIgnoreCase(sheetPreset) && !"A3".equalsIgnoreCase(sheetPreset)) sheetPreset = "A3";
+
+        Double printWidthInches = pickDoubleOrNull(dtf, new String[]{"print_width_inches", "printWidthInches"});
+        if (printWidthInches == null || printWidthInches <= 0) {
+            double sheetW = "A4".equalsIgnoreCase(sheetPreset) ? SHEET_A4_W : SHEET_A3_W;
+            printWidthInches = Math.round(sheetW * (printScale / 2.0) * 100.0) / 100.0;
+        }
+        Double sheetW = pickDoubleOrNull(dtf, new String[]{"sheet_width_inches", "sheetWidthInches"});
+        Double sheetH = pickDoubleOrNull(dtf, new String[]{"sheet_height_inches", "sheetHeightInches"});
+        if (sheetW == null) sheetW = "A4".equalsIgnoreCase(sheetPreset) ? SHEET_A4_W : SHEET_A3_W;
+        if (sheetH == null) sheetH = "A4".equalsIgnoreCase(sheetPreset) ? SHEET_A4_H : SHEET_A3_H;
+
+        DtfProductionAsset asset = null;
+        OrderItem itemEntity = (itemSnap.itemId() != null) ? orderItems.findById(itemSnap.itemId()).orElse(null) : null;
+        if (itemEntity != null) {
+            asset = DtfProductionAsset.builder()
+                    .orderItem(itemEntity)
+                    .originalAssetUrl(originalUrl)
+                    .stripColorHex(stripHex)
+                    .stripSensitivity(sens)
+                    .halftoneDensity(halftone)
+                    .printScale(printScale)
+                    .selectedSheetPreset(sheetPreset.toUpperCase())
+                    .printWidthInches(printWidthInches)
+                    .sheetWidthInches(sheetW)
+                    .sheetHeightInches(sheetH)
+                    .status("PROCESSING")
+                    .build();
+            assets.save(asset);
+        }
+
+        FetchedBytes orig = null;
+        try {
+            orig = fetchImageBytes(originalUrl, originalFilename);
+            BufferedImage src;
+            try (ByteArrayInputStream bis = new ByteArrayInputStream(orig.bytes())) {
+                src = ImageIO.read(bis);
+            }
+            if (src == null) throw new IOException("decode failed " + originalUrl);
+
+            BufferedImage processed;
+            if (printWidthInches != null && printWidthInches > 0) {
+                processed = processImageAtWidth(src, stripHex, sens, halftone, printWidthInches);
+            } else {
+                processed = processImage(src, stripHex, sens, halftone, printScale);
+            }
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            ImageIO.write(processed, "png", baos);
+            byte[] pngBytes = baos.toByteArray();
+
+            Long orderId = (snapshot.orderId() != null) ? snapshot.orderId() : 0L;
+            String objectKey = String.format("orders/%d/items/%d/production_dtf_300dpi_%d.png",
+                    orderId, itemSnap.itemId(), System.currentTimeMillis());
+            String r2Url = r2Storage.uploadBytes(objectKey, pngBytes, "image/png");
+
+            if (asset != null) {
+                asset.setR2ObjectKey(objectKey);
+                asset.setR2ImageUrl(r2Url);
+                asset.setFileSizeBytes((long) pngBytes.length);
+                asset.setExpiresAt(OffsetDateTime.now().plusDays(30));
+            }
+
+            try {
+                String dirStr = (props.dtf() != null && props.dtf().outputDir() != null) ? props.dtf().outputDir() : "./storage/dtf";
+                Path dir = Path.of(dirStr);
+                Files.createDirectories(dir);
+                String name = String.format("dtf_%d_%d.png", itemSnap.itemId(), System.currentTimeMillis());
+                Path out = dir.resolve(name);
+                Files.write(out, pngBytes);
+                if (asset != null) asset.setProcessedFilePath(out.toAbsolutePath().toString());
+            } catch (Exception localErr) {
+                log.debug("Local disk backup skipped: {}", localErr.getMessage());
+            }
+
+            if (asset != null) {
+                asset.setStatus("READY");
+                assets.save(asset);
+            }
+            log.info("DTF READY order {} item {} -> R2 key: {} ({} bytes)",
+                    snapshot.orderNumber(), itemSnap.itemId(), objectKey, pngBytes.length);
+
+            String dtfFilename = snapshot.orderNumber() + "_item" + itemSnap.itemId() + "_DTF_300DPI.png";
+            return new ProductionEmailItem(
+                    itemSnap,
+                    "READY",
+                    isHttp(r2Url) ? r2Url : null,
+                    isHttp(originalUrl) ? originalUrl : null,
+                    originalFilename,
+                    sheetPreset.toUpperCase(),
+                    printWidthInches,
+                    collarDistance,
+                    printPlacement,
+                    stripHex,
+                    sens,
+                    halftone,
+                    null,
+                    pngBytes,
+                    dtfFilename,
+                    null, // Original is linked via Download button to avoid doubling email attachment size
+                    null,
+                    null
+            );
+        } catch (Exception e) {
+            String errMsg = e.getMessage() != null ? e.getMessage().substring(0, Math.min(900, e.getMessage().length())) : "unknown";
+            if (asset != null) {
+                asset.setStatus("FAILED");
+                asset.setErrorMessage(errMsg);
+                assets.save(asset);
+            }
+            log.error("DTF render failed for order {} item {}: {}", snapshot.orderNumber(), itemSnap.itemId(), errMsg, e);
+
+            // Fallback: still deliver the original lossless artwork to admin so print is never delayed!
+            if (orig == null) orig = tryFetchImageBytes(originalUrl, originalFilename);
+            String origAttachName = resolveOriginalAttachmentName(snapshot.orderNumber(), itemSnap.itemId(), originalFilename, orig != null ? orig.contentType() : null);
+            return new ProductionEmailItem(
+                    itemSnap,
+                    "FAILED",
+                    null,
+                    isHttp(originalUrl) ? originalUrl : null,
+                    originalFilename,
+                    sheetPreset.toUpperCase(),
+                    printWidthInches,
+                    collarDistance,
+                    printPlacement,
+                    stripHex,
+                    sens,
+                    halftone,
+                    errMsg,
+                    null,
+                    null,
+                    orig != null ? orig.bytes() : null,
+                    origAttachName,
+                    orig != null ? orig.contentType() : null
+            );
+        }
+    }
+
+    private ProductionEmailItem buildFallbackEmailItem(OrderItemSnapshot itemSnap, String errorMessage) {
+        return new ProductionEmailItem(
+                itemSnap,
+                "FAILED",
+                null,
+                isHttp(itemSnap.previewRenderUrl()) ? itemSnap.previewRenderUrl() : null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                errorMessage,
+                null,
+                null,
+                null,
+                null,
+                null
+        );
+    }
+
+    private String resolveSourceUrl(JsonNode dtf, String previewRenderUrl) {
+        String originalUrl = null;
+        if (dtf != null) {
+            if (dtf.has("original_asset_url") && !dtf.get("original_asset_url").isNull()) {
+                originalUrl = dtf.get("original_asset_url").asText();
+            } else if (dtf.has("originalAssetUrl") && !dtf.get("originalAssetUrl").isNull()) {
+                originalUrl = dtf.get("originalAssetUrl").asText();
+            }
+            if (isBlankOrBlob(originalUrl) && dtf.has("preview_data_url") && !dtf.get("preview_data_url").isNull()) {
+                String cand = dtf.get("preview_data_url").asText();
+                if (!isBlankOrBlob(cand)) originalUrl = cand;
+            }
+            if (isBlankOrBlob(originalUrl) && dtf.has("previewDataUrl") && !dtf.get("previewDataUrl").isNull()) {
+                String cand2 = dtf.get("previewDataUrl").asText();
+                if (!isBlankOrBlob(cand2)) originalUrl = cand2;
+            }
+        }
+        if (isBlankOrBlob(originalUrl) && !isBlankOrBlob(previewRenderUrl)) {
+            originalUrl = previewRenderUrl;
+        }
+        return originalUrl;
+    }
+
+    private boolean isBlankOrBlob(String s) {
+        return s == null || s.isBlank() || s.toLowerCase().startsWith("blob:");
+    }
+
+    private boolean isHttp(String s) {
+        return s != null && (s.startsWith("http://") || s.startsWith("https://"));
+    }
+
+    private String resolveOriginalAttachmentName(String orderNumber, Long itemId, String originalFilename, String contentType) {
+        if (originalFilename != null && !originalFilename.isBlank()) {
+            return orderNumber + "_item" + itemId + "_" + originalFilename;
+        }
+        String ext = ".png";
+        if (contentType != null) {
+            if (contentType.contains("jpeg") || contentType.contains("jpg")) ext = ".jpg";
+            else if (contentType.contains("webp")) ext = ".webp";
+        }
+        return orderNumber + "_item" + itemId + "_original" + ext;
+    }
+
+    private record FetchedBytes(byte[] bytes, String contentType) {}
+
+    private FetchedBytes tryFetchImageBytes(String url, String filenameHint) {
+        try {
+            return fetchImageBytes(url, filenameHint);
+        } catch (Exception e) {
+            log.warn("Could not fetch original image bytes for attachment ({}): {}", url, e.getMessage());
+            return null;
+        }
+    }
+
+    private FetchedBytes fetchImageBytes(String url, String filenameHint) throws Exception {
+        if (url == null || url.isBlank()) throw new IllegalArgumentException("Empty source URL");
+        String low = url.toLowerCase();
+        if (low.startsWith("blob:")) {
+            throw new IllegalArgumentException("Blob URL is local to the browser and cannot be fetched by the server.");
+        }
+        if (url.startsWith("data:")) {
+            int c = url.indexOf(',');
+            if (c < 0) throw new IOException("Invalid data URL");
+            String meta = url.substring(5, c).toLowerCase();
+            String ct = "image/png";
+            if (meta.contains("image/jpeg") || meta.contains("image/jpg")) ct = "image/jpeg";
+            else if (meta.contains("image/webp")) ct = "image/webp";
+            String b64 = url.substring(c + 1).trim();
+            byte[] bytes = Base64.getDecoder().decode(b64.replaceAll("\\s+", ""));
+            return new FetchedBytes(bytes, ct);
+        }
+
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            byte[] r2Bytes = r2Storage.getObjectBytes(url);
+            if (r2Bytes.length > 0) {
+                return new FetchedBytes(r2Bytes, guessContentType(url, filenameHint));
+            }
+            throw new IOException("Empty bytes from R2 key: " + url);
+        }
+
+        URI uri = URI.create(url);
+        URL u = uri.toURL();
+        HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", "MetaCloth-DTF-Renderer/1.0");
+        try (InputStream in = conn.getInputStream()) {
+            byte[] bytes = in.readAllBytes();
+            String ct = conn.getContentType();
+            if (ct == null || ct.isBlank() || ct.contains("octet-stream")) {
+                ct = guessContentType(url, filenameHint);
+            } else if (ct.contains(";")) {
+                ct = ct.substring(0, ct.indexOf(';')).trim();
+            }
+            return new FetchedBytes(bytes, ct);
+        }
+    }
+
+    private String guessContentType(String url, String filenameHint) {
+        String check = (filenameHint != null ? filenameHint : "") + " " + (url != null ? url : "");
+        String low = check.toLowerCase();
+        if (low.contains(".jpg") || low.contains(".jpeg")) return "image/jpeg";
+        if (low.contains(".webp")) return "image/webp";
+        return "image/png";
     }
 
     private void processSingleItem(OrderItem item) throws Exception {
