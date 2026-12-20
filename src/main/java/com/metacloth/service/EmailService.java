@@ -1,5 +1,6 @@
 package com.metacloth.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.metacloth.config.AppProperties;
 import jakarta.annotation.PostConstruct;
 import jakarta.mail.internet.InternetAddress;
@@ -12,10 +13,15 @@ import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.NumberFormat;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -27,20 +33,27 @@ import java.util.*;
 public class EmailService {
 
     private final AppProperties properties;
+    private final ObjectMapper objectMapper;
 
     public static final long DEFAULT_MAX_ATTACHMENT_BYTES = 16L * 1024L * 1024L; // 16 MB binary (~21.3 MB base64)
+    private static final String DEFAULT_BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final DateTimeFormatter IST_FMT = DateTimeFormatter.ofPattern("dd MMM yyyy, hh:mm a 'IST'");
 
     private JavaMailSenderImpl mailSender;
+    private HttpClient httpClient;
     private boolean enabled = true;
     private boolean configured = false;
+    private boolean brevoConfigured = false;
+    private String brevoApiKey;
+    private String brevoApiUrl = DEFAULT_BREVO_API_URL;
     private String fromAddress;
     private String fromName;
     private String[] orderNotificationEmails = new String[0];
     private long maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES;
     private boolean attachImages = false;
     private volatile String lastError;
+    private volatile String lastProvider;
 
     public record EmailAttachment(String filename, byte[] bytes, String contentType) {}
 
@@ -181,42 +194,67 @@ public class EmailService {
             }
 
             if (!enabled) {
-                log.info("SMTP email notifications are disabled (SMTP_ENABLED=false).");
-                return;
-            }
-            if (username == null || username.isBlank() || password == null || password.isBlank()) {
-                log.warn("SMTP credentials missing (SMTP_USERNAME/SMTP_PASSWORD). Email notifications are disabled until configured.");
+                log.info("Email notifications are disabled (SMTP_ENABLED=false).");
                 return;
             }
 
-            JavaMailSenderImpl sender = new JavaMailSenderImpl();
-            sender.setHost(host.trim());
-            sender.setPort(port);
-            sender.setUsername(username.trim());
-            sender.setPassword(password);
-            sender.setDefaultEncoding(StandardCharsets.UTF_8.name());
+            // Initialize Brevo HTTPS API (preferred on Render Free Tier where outbound SMTP port 587 is blocked)
+            String rawBrevoKey = firstNonBlank(
+                    mailCfg != null ? mailCfg.brevoApiKey() : null,
+                    System.getProperty("BREVO_API_KEY"),
+                    System.getenv("BREVO_API_KEY"),
+                    dotEnv.get("BREVO_API_KEY")
+            );
+            if (rawBrevoKey != null && !rawBrevoKey.isBlank()) {
+                this.brevoApiKey = rawBrevoKey.trim().replace("\"", "").replace("'", "");
+                this.brevoApiUrl = firstNonBlank(
+                        mailCfg != null ? mailCfg.brevoApiUrl() : null,
+                        System.getProperty("BREVO_API_URL"),
+                        System.getenv("BREVO_API_URL"),
+                        dotEnv.get("BREVO_API_URL"),
+                        DEFAULT_BREVO_API_URL
+                ).trim();
+                this.httpClient = HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .build();
+                this.brevoConfigured = true;
+                log.info("Brevo HTTPS email provider initialized (url={}, from={}, orderNotificationRecipients={})",
+                        this.brevoApiUrl, fromAddress, Arrays.toString(orderNotificationEmails));
+            }
 
-            Properties javaMailProps = sender.getJavaMailProperties();
-            javaMailProps.put("mail.transport.protocol", "smtp");
-            javaMailProps.put("mail.smtp.auth", "true");
-            javaMailProps.put("mail.smtp.starttls.enable", "true");
-            javaMailProps.put("mail.smtp.starttls.required", "true");
-            javaMailProps.put("mail.smtp.connectiontimeout", "10000");
-            javaMailProps.put("mail.smtp.timeout", "15000");
-            javaMailProps.put("mail.smtp.writetimeout", "15000");
-            javaMailProps.put("mail.smtp.ssl.trust", host.trim());
+            // Initialize SMTP as primary (if Brevo absent) or automatic fallback (if Brevo fails)
+            if (username != null && !username.isBlank() && password != null && !password.isBlank()) {
+                JavaMailSenderImpl sender = new JavaMailSenderImpl();
+                sender.setHost(host.trim());
+                sender.setPort(port);
+                sender.setUsername(username.trim());
+                sender.setPassword(password);
+                sender.setDefaultEncoding(StandardCharsets.UTF_8.name());
 
-            this.mailSender = sender;
-            this.configured = true;
-            log.info("SMTP mail sender initialized ({}:{}, from={}, orderNotificationRecipients={})",
-                    host.trim(), port, fromAddress, Arrays.toString(orderNotificationEmails));
+                Properties javaMailProps = sender.getJavaMailProperties();
+                javaMailProps.put("mail.transport.protocol", "smtp");
+                javaMailProps.put("mail.smtp.auth", "true");
+                javaMailProps.put("mail.smtp.starttls.enable", "true");
+                javaMailProps.put("mail.smtp.starttls.required", "true");
+                javaMailProps.put("mail.smtp.connectiontimeout", "10000");
+                javaMailProps.put("mail.smtp.timeout", "15000");
+                javaMailProps.put("mail.smtp.writetimeout", "15000");
+                javaMailProps.put("mail.smtp.ssl.trust", host.trim());
+
+                this.mailSender = sender;
+                this.configured = true;
+                log.info("SMTP mail sender initialized ({}:{}, from={}, orderNotificationRecipients={})",
+                        host.trim(), port, fromAddress, Arrays.toString(orderNotificationEmails));
+            } else if (!this.brevoConfigured) {
+                log.warn("Neither BREVO_API_KEY nor SMTP credentials configured. Email notifications are disabled.");
+            }
         } catch (Exception e) {
-            log.error("Failed to initialize SMTP EmailService: {}", e.getMessage(), e);
+            log.error("Failed to initialize EmailService: {}", e.getMessage(), e);
         }
     }
 
     public boolean isConfigured() {
-        return enabled && configured && mailSender != null;
+        return enabled && (brevoConfigured || (configured && mailSender != null));
     }
 
     public String[] getOrderNotificationEmails() {
@@ -231,12 +269,16 @@ public class EmailService {
         return lastError;
     }
 
+    public String getLastProvider() {
+        return lastProvider;
+    }
+
     /**
-     * Reusable HTML email sender (for admin alerts now and customer notifications later).
+     * Reusable HTML email sender (uses Brevo HTTPS API first when configured, with automatic Gmail SMTP fallback).
      */
     public boolean sendEmail(String[] to, String subject, String htmlBody, List<EmailAttachment> attachments) {
         if (!isConfigured()) {
-            log.warn("SMTP not configured; skipping email '{}'", subject);
+            log.warn("No email provider configured; skipping email '{}'", subject);
             return false;
         }
         if (to == null || to.length == 0) {
@@ -244,6 +286,97 @@ public class EmailService {
             return false;
         }
 
+        String brevoErr = null;
+        if (brevoConfigured && httpClient != null) {
+            if (sendViaBrevo(to, subject, htmlBody, attachments)) {
+                this.lastProvider = "brevo";
+                this.lastError = null;
+                return true;
+            }
+            brevoErr = this.lastError;
+            if (configured && mailSender != null) {
+                log.warn("Brevo failed ({}); attempting Gmail SMTP fallback for '{}'", brevoErr, subject);
+            }
+        }
+
+        if (configured && mailSender != null) {
+            if (sendViaSmtp(to, subject, htmlBody, attachments)) {
+                this.lastProvider = "smtp";
+                this.lastError = null;
+                return true;
+            }
+            if (brevoErr != null) {
+                this.lastError = "Brevo: " + brevoErr + " | SMTP: " + this.lastError;
+            }
+        }
+        return false;
+    }
+
+    private boolean sendViaBrevo(String[] to, String subject, String htmlBody, List<EmailAttachment> attachments) {
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            Map<String, String> senderMap = new LinkedHashMap<>();
+            senderMap.put("email", fromAddress);
+            if (hasText(fromName)) senderMap.put("name", fromName);
+            body.put("sender", senderMap);
+
+            List<Map<String, String>> toList = new ArrayList<>();
+            for (String addr : to) {
+                if (addr != null && !addr.isBlank()) {
+                    toList.add(Map.of("email", addr.trim()));
+                }
+            }
+            if (toList.isEmpty()) {
+                this.lastError = "No valid recipient email addresses";
+                return false;
+            }
+            body.put("to", toList);
+            body.put("subject", subject);
+            body.put("htmlContent", htmlBody);
+
+            if (attachments != null && !attachments.isEmpty()) {
+                List<Map<String, String>> attList = new ArrayList<>();
+                for (EmailAttachment att : attachments) {
+                    if (att == null || att.bytes() == null || att.bytes().length == 0) continue;
+                    attList.add(Map.of(
+                            "name", sanitizeFilename(att.filename()),
+                            "content", Base64.getEncoder().encodeToString(att.bytes())
+                    ));
+                }
+                if (!attList.isEmpty()) {
+                    body.put("attachment", attList);
+                }
+            }
+
+            String jsonPayload = objectMapper.writeValueAsString(body);
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(brevoApiUrl))
+                    .timeout(Duration.ofSeconds(20))
+                    .header("accept", "application/json")
+                    .header("content-type", "application/json")
+                    .header("api-key", brevoApiKey)
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
+                    .build();
+
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                log.info("Email sent via Brevo HTTPS API: subject='{}', to={}, status={}",
+                        subject, Arrays.toString(to), resp.statusCode());
+                return true;
+            }
+            String errBody = resp.body() != null ? resp.body().replaceAll("\\s+", " ") : "";
+            if (errBody.length() > 300) errBody = errBody.substring(0, 300) + "...";
+            this.lastError = "Brevo HTTP " + resp.statusCode() + ": " + errBody;
+            log.error("Brevo API failed for '{}': {}", subject, this.lastError);
+            return false;
+        } catch (Exception e) {
+            this.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
+            log.error("Failed to send email via Brevo '{}': {}", subject, e.getMessage(), e);
+            return false;
+        }
+    }
+
+    private boolean sendViaSmtp(String[] to, String subject, String htmlBody, List<EmailAttachment> attachments) {
         try {
             boolean hasAttachments = attachments != null && attachments.stream().anyMatch(a -> a != null && a.bytes() != null && a.bytes().length > 0);
             MimeMessage message = mailSender.createMimeMessage();
@@ -263,13 +396,12 @@ public class EmailService {
             }
 
             mailSender.send(message);
-            this.lastError = null;
-            log.info("Email sent successfully: subject='{}', to={}, attachments={}",
+            log.info("Email sent via SMTP: subject='{}', to={}, attachments={}",
                     subject, Arrays.toString(to), attachments != null ? attachments.size() : 0);
             return true;
         } catch (Exception e) {
             this.lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
-            log.error("Failed to send email '{}': {}", subject, e.getMessage(), e);
+            log.error("Failed to send email via SMTP '{}': {}", subject, e.getMessage(), e);
             return false;
         }
     }

@@ -144,7 +144,7 @@ public class AdminController {
     @PostMapping("/mail/test")
     public Map<String, Object> testMail(@RequestParam(required = false) String to) {
         if (!emailService.isConfigured()) {
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "SMTP is not configured. Set SMTP_USERNAME and SMTP_PASSWORD.");
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Email provider is not configured. Set BREVO_API_KEY or SMTP_USERNAME/SMTP_PASSWORD.");
         }
         boolean sent = emailService.sendAdminTestEmail(to);
         if (!sent) {
@@ -154,6 +154,7 @@ public class AdminController {
         }
         return Map.of(
                 "sent", true,
+                "provider", Objects.toString(emailService.getLastProvider(), "unknown"),
                 "from", Objects.toString(emailService.getFromAddress(), ""),
                 "recipients", (to != null && !to.isBlank()) ? List.of(to.trim()) : Arrays.asList(emailService.getOrderNotificationEmails())
         );

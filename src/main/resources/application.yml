@@ -75,5 +75,7 @@ metacloth:
     max-attachment-bytes: ${SMTP_MAX_ATTACHMENT_BYTES:16777216}
     attach-images: ${SMTP_ATTACH_IMAGES:false}
     order-notification-emails: ${ORDER_NOTIFICATION_EMAILS:metaclothstores@gmail.com}
+    brevo-api-key: ${BREVO_API_KEY:}
+    brevo-api-url: ${BREVO_API_URL:https://api.brevo.com/v3/smtp/email}
   admin:
     emails: ${ADMIN_EMAILS:metaclothstores@gmail.com}

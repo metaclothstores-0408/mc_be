@@ -73,7 +73,9 @@ public record AppProperties(
             String fromName,
             long maxAttachmentBytes,
             boolean attachImages,
-            String orderNotificationEmails
+            String orderNotificationEmails,
+            String brevoApiKey,
+            String brevoApiUrl
     ) {
     }
 
